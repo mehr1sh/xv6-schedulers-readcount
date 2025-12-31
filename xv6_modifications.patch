@@ -1,0 +1,619 @@
+From e9698f5488b907344d129cfcfbfaff8ba4df4f19 Mon Sep 17 00:00:00 2001
+From: Mehrish <khan.mehrish01@gmail.com>
+Date: Thu, 11 Sep 2025 19:42:25 +0530
+Subject: [PATCH 1/2] XV6 assignment implementation: system call and schedulers
+
+---
+ Makefile             |   7 ++
+ kernel/proc.c        | 259 ++++++++++++++++++++++++++++++++++++++-----
+ kernel/proc.h        |  12 ++
+ kernel/syscall.c     |   2 +
+ kernel/syscall.h     |   1 +
+ kernel/sysfile.c     |   3 +
+ kernel/sysproc.c     |   8 ++
+ user/readcount.c     |  48 ++++++++
+ user/schedulertest.c |  44 ++++++++
+ user/user.h          |   1 +
+ user/usys.pl         |   1 +
+ 11 files changed, 359 insertions(+), 27 deletions(-)
+ create mode 100644 user/readcount.c
+ create mode 100644 user/schedulertest.c
+
+diff --git a/Makefile b/Makefile
+index 2d5f9e4..053b427 100644
+--- a/Makefile
++++ b/Makefile
+@@ -73,6 +73,10 @@ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ 
++ifdef SCHEDULER
++CFLAGS += -DSCHED_$(SCHEDULER)
++endif
++
+ # Disable PIE when possible (for Ubuntu 16.10 toolchain)
+ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
+ CFLAGS += -fno-pie -no-pie
+@@ -132,6 +136,7 @@ UPROGS=\
+ 	$U/_ln\
+ 	$U/_ls\
+ 	$U/_mkdir\
++	$U/_readcount\
+ 	$U/_rm\
+ 	$U/_sh\
+ 	$U/_stressfs\
+@@ -142,6 +147,8 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_schedulertest\
++
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..9bf2c2d 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,6 +5,143 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
++#include "printf.h"
++
++
++
++#ifdef SCHED_MLFQ
++#define MLFQ_LEVELS 4
++#define BOOST_INTERVAL 48        // Boost all processes every 48 ticks
++#define TIME_SLICE_Q0 1          // Queue 0: 1 tick
++#define TIME_SLICE_Q1 4          // Queue 1: 4 ticks
++#define TIME_SLICE_Q2 8          // Queue 2: 8 ticks
++#define TIME_SLICE_Q3 16         // Queue 3: 16 ticks
++
++uint64 last_boost_time = 0;      // Timestamp of last priority boost
++#endif
++
++extern struct proc proc[NPROC];
++
++#define TARGET_LATENCY 48
++#define MIN_GRANULARITY 3
++#define NICE_0_WEIGHT 1024
++
++#ifdef SCHED_MLFQ
++// Get the time slice for a given queue level
++int get_mlfq_time_slice(int queue_level) {
++  switch(queue_level) {
++    case 0: return TIME_SLICE_Q0;
++    case 1: return TIME_SLICE_Q1;
++    case 2: return TIME_SLICE_Q2;
++    case 3: return TIME_SLICE_Q3;
++    default: return TIME_SLICE_Q3;
++  }
++}
++
++// Boost all processes to highest priority queue
++void boost_all_processes(void) {
++  struct proc *p;
++  printf("MLFQ: Priority boost - moving all processes to queue 0\n");
++
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED) {
++      p->queue = 0;
++      p->queue_entry_time = ticks;
++      p->time_slices_used = 0;
++    }
++    release(&p->lock);
++  }
++  last_boost_time = ticks;
++}
++
++// Find highest-priority runnable process
++struct proc* find_highest_priority_process(void) {
++  struct proc *p;
++
++  for (int q = 0; q < MLFQ_LEVELS; q++) {
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if (p->state == RUNNABLE && p->queue == q) {
++        // Found runnable process with highest priority queue
++        return p;  // Lock remains held
++      }
++      release(&p->lock);
++    }
++  }
++  return 0;
++}
++
++// Demote process to next lower queue
++void demote_process(struct proc *p) {
++  if (p->queue < MLFQ_LEVELS - 1) {
++    printf("MLFQ: Demoting PID %d from queue %d to queue %d\\n", p->pid, p->queue, p->queue + 1);
++    p->queue++;
++    p->queue_entry_time = ticks;
++    p->time_slices_used = 0;
++  } else {
++    printf("MLFQ: PID %d stays in lowest queue %d\\n", p->pid, p->queue);
++  }
++}
++#endif
++
++// Calculate time slice for a process based on runnable process count
++uint64
++calc_time_slice(struct proc *p, int runnable_count)
++{
++  if (runnable_count == 0)
++    return MIN_GRANULARITY;
++
++  uint64 slice = TARGET_LATENCY / runnable_count;
++  return slice < MIN_GRANULARITY ? MIN_GRANULARITY : slice;
++}
++
++// Update process's virtual runtime after running
++void
++update_vruntime(struct proc *p, uint64 runtime)
++{
++  if (runtime > 0) {
++    p->vruntime += runtime * NICE_0_WEIGHT / p->weight;
++  }
++}
++
++// Count how many processes are runnable
++int
++count_runnable_processes(void)
++{
++  struct proc *p;
++  int count = 0;
++
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state == RUNNABLE)
++      count++;
++    release(&p->lock);
++  }
++
++  return count;
++}
++
++uint64 
++nice_to_weight(int nice)
++{
++  if (nice == 0) return NICE_0_WEIGHT;
++  
++  if (nice < 0) {
++    uint64 weight = NICE_0_WEIGHT;
++    for (int i = 0; i < -nice; i++) {
++      weight = (weight * 5) / 4;
++    }
++    return weight;
++  } else {
++    uint64 weight = NICE_0_WEIGHT;
++    for (int i = 0; i < nice; i++) {
++      weight = (weight * 4) / 5;
++    }
++    return weight;
++  }
++}
++
+ 
+ struct cpu cpus[NCPU];
+ 
+@@ -123,6 +260,18 @@ allocproc(void)
+ 
+ found:
+   p->pid = allocpid();
++    // Initialize scheduling fields
++  p->ctime = ticks;
++  p->nice = 0;
++  p->weight = nice_to_weight(0);
++  p->vruntime = 0;
++  p->start_time = 0;
++  p->time_slice = MIN_GRANULARITY;
++  p->queue = 0;
++  p->queue_entry_time = ticks;
++  p->time_slices_used = 0;
++  p->total_runtime = 0;
++
+   p->state = USED;
+ 
+   // Allocate a trapframe page.
+@@ -421,44 +570,100 @@ kwait(uint64 addr)
+ void
+ scheduler(void)
+ {
+-  struct proc *p;
++  
+   struct cpu *c = mycpu();
+-
++  
+   c->proc = 0;
+   for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
+     intr_on();
+-    intr_off();
+-
+-    int found = 0;
+-    for(p = proc; p < &proc[NPROC]; p++) {
++#ifdef SCHED_CFS
++    // CFS Scheduler
++    struct proc *next_proc = 0;
++    uint64 min_vruntime = __UINT64_MAX__;
++    int runnable_count = 0;
++    struct proc *p;
++    // Find runnable processes and select process with smallest vruntime
++    for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
+-        found = 1;
++      if (p->state == RUNNABLE) {
++        runnable_count++;
++        if (p->vruntime < min_vruntime) {
++          min_vruntime = p->vruntime;
++          if (next_proc != 0)
++            release(&next_proc->lock);
++          next_proc = p;
++        } else {
++          release(&p->lock);
++        }
++      } else {
++        release(&p->lock);
+       }
+-      release(&p->lock);
+     }
+-    if(found == 0) {
+-      // nothing to run; stop running on this core until an interrupt.
+-      asm volatile("wfi");
++
++    if (next_proc != 0 && runnable_count > 0) {
++      // Calculate and assign time slice
++      next_proc->time_slice = calc_time_slice(next_proc, runnable_count);
++      next_proc->start_time = ticks;
++
++      // Debug print to verify scheduler behavior
++      printf("[CFS] PID: %d | vRuntime: %d | TimeSlice: %d\n",
++             next_proc->pid, (int)next_proc->vruntime, (int)next_proc->time_slice);
++
++      // Run the selected process
++      next_proc->state = RUNNING;
++      c->proc = next_proc;
++      swtch(&c->context, &next_proc->context);
++
++      // After running, update vruntime based on actual runtime
++      uint64 runtime = ticks - next_proc->start_time;
++      update_vruntime(next_proc, runtime);
++
++      c->proc = 0;
++      release(&next_proc->lock);
+     }
++#endif
++
++#ifdef SCHED_MLFQ
++    // Check if it is time to boost all processes
++    if (ticks - last_boost_time >= BOOST_INTERVAL) {
++      boost_all_processes();
++    }
++
++    struct proc *next_proc = find_highest_priority_process();
++
++    if (next_proc != 0) {
++      int time_slice = get_mlfq_time_slice(next_proc->queue);
++      uint64 start_time = ticks;
++
++      printf("MLFQ: Scheduling PID %d from queue %d (time slice: %d)\\n", next_proc->pid, next_proc->queue, time_slice);
++
++      next_proc->state = RUNNING;
++      next_proc->start_time = start_time;
++      c->proc = next_proc;
++      swtch(&c->context, &next_proc->context);
++
++      uint64 runtime = ticks - start_time;
++      next_proc->total_runtime += runtime;
++      next_proc->time_slices_used++;
++
++      printf("MLFQ: PID %d ran for %d ticks (time slice was %d)\\n", next_proc->pid, (int)runtime, time_slice);
++
++      if (runtime >= time_slice && next_proc->state == RUNNABLE) {
++        demote_process(next_proc);
++      } else if (next_proc->state == RUNNABLE) {
++        printf("MLFQ: PID %d yielded voluntarily, staying in queue %d\\n", next_proc->pid, next_proc->queue);
++      }
++
++      c->proc = 0;
++      release(&next_proc->lock);
++    }
++#endif
++
+   }
+ }
+ 
++
++
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+ // intena because intena is a property of this
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..b63200c 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,16 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++    // Scheduling fields
++  uint64 ctime;                // Creation time
++  int nice;                    // Nice value (-20 to 19)
++  uint64 weight;               // Scheduling weight
++  uint64 vruntime;             // Virtual runtime
++  uint64 start_time;           // When process started running
++  uint64 time_slice;           // Current time slice
++  int queue;                   // Current queue level
++  uint64 queue_entry_time;     // When entered current queue
++  int time_slices_used;        // Time slices used in current queue
++  uint64 total_runtime;        // Total runtime for the process
++
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..b694c91 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,7 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getreadcount(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +127,7 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_getreadcount] sys_getreadcount,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..0cf477a 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,4 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getreadcount 22
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index d8234ce..c1d9693 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -68,6 +68,9 @@ sys_dup(void)
+ uint64
+ sys_read(void)
+ {
++  extern uint64 global_read_count;
++  global_read_count++;
++
+   struct file *f;
+   int n;
+   uint64 p;
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..5f82ba2 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -7,6 +7,8 @@
+ #include "proc.h"
+ #include "vm.h"
+ 
++uint64 global_read_count = 0;
++
+ uint64
+ sys_exit(void)
+ {
+@@ -105,3 +107,9 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_getreadcount(void)
++{
++  return global_read_count;
++}
+diff --git a/user/readcount.c b/user/readcount.c
+new file mode 100644
+index 0000000..bf4da8d
+--- /dev/null
++++ b/user/readcount.c
+@@ -0,0 +1,48 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int
++main(void)
++{
++  int initial_count, final_count;
++  int fd;
++  char buf[100];
++  
++  printf("=== Testing getreadcount() System Call ===\n");
++  
++  initial_count = getreadcount();
++  printf("Initial read count: %d\n", initial_count);
++  
++  fd = open("testfile.txt", 0x200 | 0x002);
++  if (fd < 0) {
++    printf("ERROR: Failed to create test file\n");
++    exit(1);
++  }
++  
++  write(fd, "This is test data for reading exactly 100 bytes of content to test our getreadcount syscall!", 100);
++  close(fd);
++  
++  fd = open("testfile.txt", 0);
++  if (fd < 0) {
++    printf("ERROR: Failed to open test file\n");
++    exit(1);
++  }
++  
++  int bytes_read = read(fd, buf, 100);
++  printf("Read %d bytes from file\n", bytes_read);
++  close(fd);
++  
++  final_count = getreadcount();
++  printf("Final read count: %d\n", final_count);
++  printf("Increase in read count: %d\n", final_count - initial_count);
++  
++  if (final_count > initial_count) {
++    printf("SUCCESS: getreadcount() is working correctly!\n");
++  } else {
++    printf("ERROR: getreadcount() may not be working properly\n");
++  }
++  
++  unlink("testfile.txt");
++  exit(0);
++}
+diff --git a/user/schedulertest.c b/user/schedulertest.c
+new file mode 100644
+index 0000000..ec2b8e5
+--- /dev/null
++++ b/user/schedulertest.c
+@@ -0,0 +1,44 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++void
++cpu_task(int id, int work)
++{
++  printf("CPU Task %d: Starting\n", id);
++  volatile int sum = 0;
++  for(int i = 0; i < work; i++) {
++    for(int j = 0; j < 1000; j++) {
++      sum += i * j;
++    }
++  }
++  printf("CPU Task %d: Finished\n", id);
++  exit(0);
++}
++
++int
++main(int argc, char *argv[])
++{
++  if(argc < 2) {
++    printf("Usage: schedulertest cpu\n");
++    exit(1);
++  }
++
++  printf("=== Scheduler Test ===\n");
++  
++  if(strcmp(argv[1], "cpu") == 0) {
++    for(int i = 0; i < 3; i++) {
++      int pid = fork();
++      if(pid == 0) {
++        cpu_task(i+1, 2000 * (i+1));
++      }
++    }
++    
++    for(int i = 0; i < 3; i++) {
++      wait(0);
++    }
++  }
++  
++  printf("Test complete\n");
++  exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index ac84de9..38543f4 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,7 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int getreadcount(void);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..05223bf 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,4 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("getreadcount");
+-- 
+2.43.0
+
+
+From e31431d848eb8cdb44c3d21a8b8fb1892d861f50 Mon Sep 17 00:00:00 2001
+From: Mehrish <khan.mehrish01@gmail.com>
+Date: Fri, 12 Sep 2025 10:36:49 +0530
+Subject: [PATCH 2/2] My xv6 assignment: FCFS, CFS, MLFQ, getreadcount syscall
+
+---
+ kernel/proc.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9bf2c2d..39384e3 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -623,6 +623,38 @@ scheduler(void)
+     }
+ #endif
+ 
++#ifdef SCHED_FCFS
++    // FCFS Scheduler
++    struct proc *p;
++    struct proc *earliest_proc = 0;
++    uint64 earliest_time = (uint64)-1;
++
++    // Find the RUNNABLE process with the smallest ctime
++    for (p = proc; p < &proc[NPROC]; p++) {
++        acquire(&p->lock);
++        if (p->state == RUNNABLE && p->ctime < earliest_time) {
++            if (earliest_proc)
++                release(&earliest_proc->lock);
++            earliest_proc = p;
++            earliest_time = p->ctime;
++        } else {
++            release(&p->lock);
++        }
++    }
++
++    if (earliest_proc) {
++        // Print debug info
++        printf("[FCFS] Scheduling PID: %d (ctime: %d)\n", earliest_proc->pid, (int)earliest_proc->ctime);
++
++        earliest_proc->state = RUNNING;
++        c->proc = earliest_proc;
++        swtch(&c->context, &earliest_proc->context);
++        c->proc = 0;
++        release(&earliest_proc->lock);
++    }
++#endif
++
++
+ #ifdef SCHED_MLFQ
+     // Check if it is time to boost all processes
+     if (ticks - last_boost_time >= BOOST_INTERVAL) {
+-- 
+2.43.0
+
